@@ -729,24 +729,24 @@
     function sigmaScale(tf) {
         // tf: 0 = 检测框顶部（额头），1 = 下巴；>1 进入脖子
         const K = [
-            [0.00, 1.00], [0.32, 0.99], [0.46, 1.03], [0.58, 1.13],
-            [0.70, 1.28], [0.80, 1.37], [0.90, 1.33], [1.00, 1.18],
+            [0.00, 1.00], [0.32, 0.99], [0.46, 1.04], [0.58, 1.15],
+            [0.70, 1.31], [0.80, 1.34], [0.88, 1.19], [0.95, 1.05], [1.00, 1.00],
         ];
         if (tf <= 0) return 1;
-        if (tf > 1) return lerp(1.18, 1, clamp((tf - 1) / 0.25, 0, 1));
+        if (tf > 1) return 1;
         for (let i = 0; i < K.length - 1; i++) {
             const t0 = K[i][0];
             const t1 = K[i + 1][0];
             if (tf <= t1) return lerp(K[i][1], K[i + 1][1], (tf - t0) / (t1 - t0 || 1));
         }
-        return 1.18;
+        return 1.00;
     }
 
     function sigmaGrow(tf) {
         // 下巴往下长一点，σ 脸才够方
-        if (tf <= 0.62) return 1;
-        if (tf <= 1) return 1 + (tf - 0.62) * 0.58;
-        return lerp(1.22, 1, clamp((tf - 1) / 0.25, 0, 1));
+        if (tf <= 0.5) return 1;
+        if (tf <= 1) return 1 + (tf - 0.5) * 0.95;
+        return lerp(1.475, 1, clamp((tf - 1) / 0.3, 0, 1));
     }
 
     // 像素级平滑形变：在 1/2 分辨率上做位移场采样，位移在 x 方向连续，
@@ -782,7 +782,7 @@
         const top = faceTopS * SC;
         const hw = (faceWS / 2) * SC;
         const hh = faceHS * SC;
-        const fade = hw * 0.62;     // 横向淡出带，落在头发上
+        const fade = hw * 0.95;     // 横向淡出带，落在头发上，避免位移突变拉丝
         const padW = snapW * SC;
 
         // 纵向：源行 → 目标行的累积映射，再求逆，得到「目标行取哪一行」
@@ -916,7 +916,7 @@
         const b = f.box;
 
         // 形变区域：横向给外扩留位置，纵向带上脖子
-        const padX = b.w * 0.32;
+        const padX = b.w * 0.34;
         const padTop = b.h * 0.12;
         const padBottom = b.h * 0.32;
         let regionX = Math.max(0, b.x - padX);
