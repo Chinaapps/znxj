@@ -148,12 +148,8 @@ body {
     pointer-events: none;
 }
 
-#layer2d {
+#layer {
     z-index: 1;
-}
-
-#layer3d {
-    z-index: 2;
     pointer-events: none;
 }
 
@@ -409,6 +405,27 @@ body {
 
 .fx-scroll::-webkit-scrollbar {
     display: none;
+}
+
+.chip-new-host,
+.chip {
+    position: relative;
+}
+
+.chip .badge-new {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    padding: 1px 5px;
+    border-radius: 999px;
+    font-size: 9px;
+    line-height: 1.5;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    color: #2a0b16;
+    background: linear-gradient(135deg, #ffd166, #ff6fae);
+    box-shadow: 0 2px 8px rgba(255, 111, 174, 0.45);
+    pointer-events: none;
 }
 
 .chip {

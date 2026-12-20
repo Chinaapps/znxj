@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
 <meta name="theme-color" content="#06060b">
-<meta name="description" content="浏览器里跑的人脸追踪 AR 特效相机：3D 猫耳、皇冠、酷镜、粒子，以及马赛克与柔焦隐私保护。">
-<title>3D AR 特效相机</title>
+<meta name="description" content="浏览器里跑的人脸追踪 AR 特效相机：Sigma 脸、猫耳、皇冠、酷镜、粒子，以及马赛克与柔焦隐私保护。全部在本地处理。">
+<title>AR 特效相机 · 人脸追踪</title>
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
@@ -18,15 +18,14 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-dot" aria-hidden="true"></span>
-      <h1>3D AR 特效相机</h1>
+      <h1>AR 特效相机</h1>
     </div>
     <button class="icon-btn" id="helpBtn" type="button" aria-label="使用帮助">?</button>
   </header>
 
   <main class="stage" id="stage">
     <video id="video" playsinline autoplay muted aria-hidden="true"></video>
-    <canvas id="layer2d"></canvas>
-    <canvas id="layer3d"></canvas>
+    <canvas id="layer"></canvas>
 
     <div class="hud">
       <div class="badge" id="badge"><i></i><span>初始化</span></div>
@@ -56,6 +55,10 @@
 
   <section class="dock">
     <div class="fx-scroll" id="fxScroll" role="tablist" aria-label="特效选择">
+      <button class="chip" data-fx="sigma" role="tab" aria-selected="false" type="button">
+        <span class="badge-new">新</span>
+        <span class="emoji">🗿</span><span class="label">Sigma 脸</span>
+      </button>
       <button class="chip active" data-fx="none" role="tab" aria-selected="true" type="button">
         <span class="emoji">📷</span><span class="label">原画</span>
       </button>
@@ -109,11 +112,13 @@
   <div class="modal-body sheet">
     <h2>使用说明</h2>
     <ul>
-      <li><b>特效</b>：底部横条切换，马赛克 / 柔焦会自动追踪遮挡人脸。</li>
+      <li><b>特效</b>：底部横条切换，全部特效都会自动追踪人脸。</li>
+      <li><b>Sigma 脸</b>：左眉上挑、右眉下压、眼睛压扁、下颌放大，网上流行的「sigma」表情。</li>
+      <li><b>饰品</b>：猫耳 / 皇冠 / 酷镜是带光影的 2D 贴图，跟着头一起转，不会像真 3D 那样抖。</li>
       <li><b>拍照</b>：中间白色快门，或按空格键；拍完可保存或分享。</li>
       <li><b>切换镜头</b>：左下角按钮在前置 / 后置之间切换。</li>
       <li><b>镜像</b>：右下角按钮控制预览是否左右翻转（前置默认镜像）。</li>
-      <li><b>快捷键</b>：0 原画 · 1 马赛克 · 2 柔焦 · 3 猫耳 · 4 皇冠 · 5 酷镜 · 6 粒子。</li>
+      <li><b>快捷键</b>：0 原画 · 1 Sigma 脸 · 2 马赛克 · 3 柔焦 · 4 猫耳 · 5 皇冠 · 6 酷镜 · 7 粒子。</li>
     </ul>
     <p class="fine">画面只在你的浏览器本地处理，不会上传到任何服务器。</p>
     <button class="btn primary block" id="closeHelp" type="button">知道了</button>

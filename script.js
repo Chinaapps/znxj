@@ -1,46 +1,46 @@
 /* ==========================================================
-   3D AR 特效相机 — 逻辑
-   - 摄像头画面用 2D Canvas 绘制，人脸追踪用 face-api.js
-   - 3D 饰品用 Three.js 正交相机按屏幕像素对齐
-   - 依赖按需加载：不选特效就只加载摄像头
+   3D AR 特效相机 — 逻辑（v3.0 伪 3D / 2D 贴图版）
+   - 摄像头画面 + 所有特效都画在同一张 2D Canvas 上
+   - 饰品是带高光/阴影的 2D 贴图，用旋转/斜切/缩放模拟立体
+   - 新增 Sigma 脸：整脸行缩放（大下颌）+ 眼睛压扁 + 眉毛扭转
+   - 依赖只在选到需要人脸的特效时才加载
    ========================================================== */
 'use strict';
 
 (function () {
     /* =============== 配置 =============== */
     const CFX = {
-        detectIntervalMin: 80,     // 两次推理的最小间隔（ms）
-        detectIntervalMax: 420,
-        detectWidth: 320,          // 推理输入宽度
-        scoreThreshold: 0.42,
-        lostGrace: 700,            // 丢脸后保留追踪结果的宽限（ms）
-        smooth: 0.42,              // 追踪平滑系数（每 16.7ms）
+        detectIntervalMin: 66,
+        detectIntervalMax: 320,
+        detectWidth: 360,
+        scoreThreshold: 0.4,
+        lostGrace: 800,
+        smooth: 0.5,
         dprCap: 2,
     };
 
-    const FX_2D = ['mosaic', 'blur'];
-    const FX_3D = ['catEars', 'crown', 'glasses', 'particles'];
+    const FX_SPRITE = ['catEars', 'crown', 'glasses', 'particles'];
+    const FX_NEEDS_FACE = ['sigma', 'mosaic', 'blur'].concat(FX_SPRITE);
     const FX_NAMES = {
-        none: '原画', mosaic: '马赛克挡脸', blur: '柔焦挡脸',
-        catEars: '3D 猫耳', crown: '3D 皇冠', glasses: '3D 酷镜', particles: 'AR 粒子',
+        none: '原画', sigma: 'Sigma 脸', mosaic: '马赛克挡脸', blur: '柔焦挡脸',
+        catEars: '猫耳', crown: '皇冠', glasses: '酷镜', particles: 'AR 粒子',
     };
 
+    // 国内可用的镜像排在前面：npmmirror 最快，gcore/unpkg 兜底；cdn.jsdelivr 在国内常被限速
     const CDN = {
-        three: [
-            'https://cdn.jsdelivr.net/npm/three@0.157.0/build/three.min.js',
-            'https://unpkg.com/three@0.157.0/build/three.min.js',
-        ],
         tf: [
-            'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.11.0/dist/tf.min.js',
+            'https://registry.npmmirror.com/@tensorflow/tfjs/4.11.0/files/dist/tf.min.js',
+            'https://gcore.jsdelivr.net/npm/@tensorflow/tfjs@4.11.0/dist/tf.min.js',
             'https://unpkg.com/@tensorflow/tfjs@4.11.0/dist/tf.min.js',
         ],
         faceApi: [
-            'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/dist/face-api.js',
             'https://unpkg.com/@vladmandic/face-api@1.7.12/dist/face-api.js',
+            'https://gcore.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/dist/face-api.js',
+            'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/dist/face-api.js',
         ],
         model: [
-            'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/model',
             'https://unpkg.com/@vladmandic/face-api@1.7.12/model',
+            'https://gcore.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/model',
         ],
     };
 
@@ -48,9 +48,8 @@
     const $ = (id) => document.getElementById(id);
     const stage = $('stage');
     const video = $('video');
-    const layer2d = $('layer2d');
-    const layer3d = $('layer3d');
-    const ctx = layer2d.getContext('2d');
+    const layer = $('layer');
+    const ctx = layer.getContext('2d');
     const badge = $('badge');
     const hudTip = $('hudTip');
     const cover = $('cover');
@@ -62,7 +61,6 @@
     const errorDesc = $('errorDesc');
     const toastEl = $('toast');
     const flashEl = $('flash');
-    const chipWrap = $('fxScroll');
     const chips = Array.from(document.querySelectorAll('.chip'));
     const previewModal = $('previewModal');
     const previewImg = $('previewImg');
@@ -87,26 +85,30 @@
     let modelsReady = false;
     let faceapi = null;
     let detectorOptions = null;
-    let useTinyLandmarks = true;
     let detectCanvas = null;
     let detectCtx = null;
     let detecting = false;
     let lastDetectAt = 0;
     let detectInterval = CFX.detectIntervalMin;
-    let rawTrack = null;    // 归一化视频坐标
-    let soft = null;        // 显示坐标（平滑后）
-    let inflight = null;
+    let rawTrack = null;
+    let soft = null;
     let lastDetectionCost = 0;
+    let modelsLoading = null;
+    let detectAttempts = 0;
+    let detectHits = 0;
+    let detectSlow = 0;
+    let preferCpu = false;
+    let detectTimer = 0;
+    let sigmaCost = 0;
 
-    // 3D
-    let THREE = null;
-    let renderer = null;
-    let scene = null;
-    let camera3d = null;
-    const objects = {};
-    let threeLoading = null;
-    let faceLoading = null;
-    let fxToken = 0;
+    // 离屏画布（复用，避免每帧新建）
+    const bufSnap = document.createElement('canvas');
+    const bufPatch = document.createElement('canvas');
+    const bufMask = document.createElement('canvas');
+    const scratch = document.createElement('canvas');
+    const partPool = {};
+
+    const glowCache = {};
 
     // 拍照
     let shotCanvas = null;
@@ -115,9 +117,6 @@
     /* =============== 小工具 =============== */
     const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
     const lerp = (a, b, t) => a + (b - a) * t;
-
-    // 依赖加载时保留一个可复用的临时 canvas，避免每帧 new
-    const scratch = document.createElement('canvas');
 
     function setBadge(state, text) {
         if (badge.dataset.state === state && badge.dataset.label === text) return;
@@ -151,13 +150,29 @@
     /* =============== 动态加载脚本 =============== */
     const scriptCache = new Map();
 
-    function injectScript(src) {
+    function injectScript(src, timeoutMs) {
         return new Promise((resolve, reject) => {
             const el = document.createElement('script');
             el.src = src;
             el.async = true;
-            el.onload = () => resolve(src);
+            let done = false;
+            // 卡住的 CDN 不能一直等，超时就换下一个源
+            const timer = setTimeout(() => {
+                if (done) return;
+                done = true;
+                el.remove();
+                reject(new Error('脚本加载超时: ' + src));
+            }, timeoutMs || 15000);
+            el.onload = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                resolve(src);
+            };
             el.onerror = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
                 el.remove();
                 reject(new Error('脚本加载失败: ' + src));
             };
@@ -193,19 +208,9 @@
         view.pxW = Math.round(view.cw * view.dpr);
         view.pxH = Math.round(view.ch * view.dpr);
 
-        if (layer2d.width !== view.pxW || layer2d.height !== view.pxH) {
-            layer2d.width = view.pxW;
-            layer2d.height = view.pxH;
-        }
-
-        if (renderer) {
-            renderer.setPixelRatio(view.dpr);
-            renderer.setSize(view.cw, view.ch, false);
-            camera3d.left = -view.cw / 2;
-            camera3d.right = view.cw / 2;
-            camera3d.top = view.ch / 2;
-            camera3d.bottom = -view.ch / 2;
-            camera3d.updateProjectionMatrix();
+        if (layer.width !== view.pxW || layer.height !== view.pxH) {
+            layer.width = view.pxW;
+            layer.height = view.pxH;
         }
         soft = null;
     }
@@ -218,63 +223,6 @@
         }
         if (video.srcObject) video.srcObject = null;
         videoReady = false;
-    }
-
-    async function startCamera(mode) {
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-            showError('当前环境不支持摄像头', '请通过 HTTPS 或 localhost 打开本页面');
-            return false;
-        }
-        stopStream();
-        facing = mode;
-        try {
-            stream = await navigator.mediaDevices.getUserMedia({
-                audio: false,
-                video: {
-                    facingMode: mode === 'user' ? 'user' : { exact: 'environment' },
-                    width: { ideal: 1280 },
-                    height: { ideal: 960 },
-                    frameRate: { ideal: 30, max: 30 },
-                },
-            });
-        } catch (err) {
-            // 后置不支持时回退到默认摄像头
-            if (mode !== 'user') {
-                try {
-                    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
-                } catch (err2) {
-                    showError(...explainCameraError(err2));
-                    return false;
-                }
-            } else {
-                showError(...explainCameraError(err));
-                return false;
-            }
-        }
-
-        video.srcObject = stream;
-
-        return await new Promise((resolve) => {
-            const onReady = () => {
-                video.removeEventListener('loadedmetadata', onReady);
-                const p = video.play();
-                if (p && p.catch) p.catch(() => { });
-                videoReady = true;
-                mirror = facing === 'user';
-                syncMirrorBtn();
-                errorCover.hidden = true;
-                hideCover();
-                resize();
-                setBadge('ready', '就绪');
-                resolve(true);
-            };
-            if (video.readyState >= 1 && video.videoWidth) onReady();
-            else video.addEventListener('loadedmetadata', onReady, { once: true });
-            // 兜底：某些浏览器 loadedmetadata 不触发
-            setTimeout(() => {
-                if (!videoReady && video.videoWidth) onReady();
-            }, 1200);
-        });
     }
 
     function explainCameraError(err) {
@@ -306,223 +254,67 @@
         }
     }
 
-    /* =============== 依赖：Three.js =============== */
-    function ensureThree() {
-        if (renderer) return Promise.resolve();
-        if (threeLoading) return threeLoading;
-        threeLoading = (async () => {
-            await loadScript(CDN.three, 'three');
-            if (!window.THREE) throw new Error('THREE 未就绪');
-            THREE = window.THREE;
-            initThree();
-            buildObjects();
-            resize();
-        })().catch((err) => {
-            threeLoading = null;
-            throw err;
-        });
-        return threeLoading;
-    }
-
-    function initThree() {
-        renderer = new THREE.WebGLRenderer({
-            canvas: layer3d,
-            alpha: true,
-            antialias: true,
-            powerPreference: 'high-performance',
-        });
-        renderer.setPixelRatio(view.dpr);
-        renderer.setClearColor(0x000000, 0);
-        if ('outputColorSpace' in renderer) renderer.outputColorSpace = THREE.SRGBColorSpace;
-
-        scene = new THREE.Scene();
-        camera3d = new THREE.OrthographicCamera(-view.cw / 2, view.cw / 2, view.ch / 2, -view.ch / 2, 0.1, 200);
-        camera3d.position.z = 40;
-
-        scene.add(new THREE.AmbientLight(0xffffff, 1.15));
-        const key = new THREE.DirectionalLight(0xffffff, 1.5);
-        key.position.set(-0.35, 0.8, 1);
-        scene.add(key);
-        const rim = new THREE.DirectionalLight(0x8ea2ff, 0.9);
-        rim.position.set(0.6, -0.5, 0.8);
-        scene.add(rim);
-        const warm = new THREE.DirectionalLight(0xffd2e6, 0.6);
-        warm.position.set(0.8, 0.4, 0.6);
-        scene.add(warm);
-    }
-
-    function buildObjects() {
-        objects.catEars = buildCatEars();
-        objects.crown = buildCrown();
-        objects.glasses = buildGlasses();
-        objects.particles = buildParticles();
-        Object.values(objects).forEach((g) => {
-            g.visible = false;
-            g.rotation.order = 'ZYX';
-            scene.add(g);
-        });
-    }
-
-    // 尺寸以「人脸宽度 = 100 单位」为基准
-    function buildCatEars() {
-        const group = new THREE.Group();
-        const outer = new THREE.MeshPhongMaterial({
-            color: 0xff8fb4, shininess: 70, specular: 0x664455,
-            emissive: 0x2a0d18, emissiveIntensity: 0.6,
-        });
-        const inner = new THREE.MeshPhongMaterial({
-            color: 0xffc9dd, shininess: 40, emissive: 0x4a1a2c, emissiveIntensity: 0.6,
-            depthTest: false, depthWrite: false,
-        });
-        const earGeo = new THREE.ConeGeometry(14, 30, 32);
-        const innerGeo = new THREE.ConeGeometry(8, 18, 24);
-
-        [-1, 1].forEach((side) => {
-            const ear = new THREE.Mesh(earGeo, outer);
-            ear.position.set(side * 23, 13, 0);
-            ear.rotation.z = -side * 0.26;
-            const hole = new THREE.Mesh(innerGeo, inner);
-            hole.position.set(0, -2, 6);
-            hole.renderOrder = 2;
-            ear.add(hole);
-            group.add(ear);
-        });
-        return group;
-    }
-
-    function buildCrown() {
-        const group = new THREE.Group();
-        const gold = new THREE.MeshPhongMaterial({
-            color: 0xffcc33, shininess: 150, specular: 0xfff6cc,
-            emissive: 0x3a2a00, emissiveIntensity: 0.45,
-        });
-        const gem = new THREE.MeshPhongMaterial({
-            color: 0xff2f6a, shininess: 220, specular: 0xffffff,
-            emissive: 0x5a0018, emissiveIntensity: 0.9,
-        });
-
-        const band = new THREE.Mesh(new THREE.TorusGeometry(26, 3.4, 16, 64), gold);
-        band.rotation.x = -0.34;
-        group.add(band);
-
-        const spikeGeo = new THREE.ConeGeometry(5, 20, 24);
-        const gemGeo = new THREE.SphereGeometry(3.2, 20, 16);
-        [-20, -10, 0, 10, 20].forEach((x, i) => {
-            const y = Math.sqrt(Math.max(0, 26 * 26 - x * x));
-            const spike = new THREE.Mesh(spikeGeo, gold);
-            spike.position.set(x, y + 8, 0);
-            group.add(spike);
-            const stone = new THREE.Mesh(gemGeo, gem);
-            stone.position.set(x, y - 1, 4.5);
-            group.add(stone);
-            if (i % 2 === 0) {
-                const small = new THREE.Mesh(new THREE.SphereGeometry(2.2, 16, 12), gem);
-                small.position.set(x * 0.75, y * 0.72 + 3, 4.5);
-                group.add(small);
-            }
-        });
-        return group;
-    }
-
-    function buildGlasses() {
-        const group = new THREE.Group();
-        const frameMat = new THREE.MeshPhongMaterial({
-            color: 0x14161f, shininess: 180, specular: 0x8899bb,
-            emissive: 0x080a14, emissiveIntensity: 0.6,
-        });
-        const lensMat = new THREE.MeshPhongMaterial({
-            color: 0x2b3a52, shininess: 220, specular: 0xbfe6ff,
-            transparent: true, opacity: 0.34, depthWrite: false,
-        });
-
-        const rimGeo = new THREE.TorusGeometry(11.8, 1.8, 14, 48);
-        const lensGeo = new THREE.CircleGeometry(10.8, 40);
-        [-17.6, 17.6].forEach((x) => {
-            const rim = new THREE.Mesh(rimGeo, frameMat);
-            rim.position.set(x, 0, 0);
-            group.add(rim);
-            const lens = new THREE.Mesh(lensGeo, lensMat);
-            lens.position.set(x, 0, 0.8);
-            group.add(lens);
-        });
-
-        const bridge = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.5, 11, 12), frameMat);
-        bridge.rotation.z = Math.PI / 2;
-        bridge.position.set(0, 1, 0);
-        group.add(bridge);
-
-        group.rotation.x = -0.12;
-        return group;
-    }
-
-    // 圆形柔光贴图：让粒子是光点而不是方块
-    function makeGlowTexture() {
-        const c = document.createElement('canvas');
-        c.width = 64;
-        c.height = 64;
-        const g = c.getContext('2d');
-        const grd = g.createRadialGradient(32, 32, 0, 32, 32, 32);
-        grd.addColorStop(0, 'rgba(255,255,255,1)');
-        grd.addColorStop(0.3, 'rgba(255,255,255,0.72)');
-        grd.addColorStop(1, 'rgba(255,255,255,0)');
-        g.fillStyle = grd;
-        g.fillRect(0, 0, 64, 64);
-        const tex = new THREE.CanvasTexture(c);
-        tex.needsUpdate = true;
-        return tex;
-    }
-
-    function buildParticles() {
-        const group = new THREE.Group();
-        const count = 90;
-        const base = new Float32Array(count * 3);
-        const phase = new Float32Array(count * 2);
-        const colors = new Float32Array(count * 3);
-        const palette = [
-            [1.0, 0.30, 0.65],
-            [0.49, 0.30, 1.0],
-            [0.15, 0.90, 1.0],
-            [1.0, 0.85, 0.45],
-        ];
-        for (let i = 0; i < count; i++) {
-            const a = Math.random() * Math.PI * 2;
-            const r = 26 + Math.pow(Math.random(), 0.7) * 62;
-            base[i * 3] = Math.cos(a) * r;
-            base[i * 3 + 1] = Math.sin(a) * r * 1.15;
-            base[i * 3 + 2] = (Math.random() - 0.5) * 26;
-            phase[i * 2] = Math.random() * Math.PI * 2;
-            phase[i * 2 + 1] = 0.4 + Math.random() * 0.9;
-            const c = palette[(Math.random() * palette.length) | 0];
-            colors[i * 3] = c[0];
-            colors[i * 3 + 1] = c[1];
-            colors[i * 3 + 2] = c[2];
+    async function startCamera(mode) {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            showError('当前环境不支持摄像头', '请通过 HTTPS 或 localhost 打开本页面');
+            return false;
         }
-        const geom = new THREE.BufferGeometry();
-        geom.setAttribute('position', new THREE.BufferAttribute(base.slice(), 3));
-        geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-        const mat = new THREE.PointsMaterial({
-            size: 7,
-            map: makeGlowTexture(),
-            vertexColors: true,
-            transparent: true,
-            opacity: 0.95,
-            depthWrite: false,
-            blending: THREE.AdditiveBlending,
-            sizeAttenuation: false,
+        stopStream();
+        facing = mode;
+        try {
+            stream = await navigator.mediaDevices.getUserMedia({
+                audio: false,
+                video: {
+                    facingMode: mode === 'user' ? 'user' : { exact: 'environment' },
+                    width: { ideal: 1280 },
+                    height: { ideal: 960 },
+                    frameRate: { ideal: 30, max: 30 },
+                },
+            });
+        } catch (err) {
+            if (mode !== 'user') {
+                try {
+                    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+                } catch (err2) {
+                    showError(...explainCameraError(err2));
+                    return false;
+                }
+            } else {
+                showError(...explainCameraError(err));
+                return false;
+            }
+        }
+
+        video.srcObject = stream;
+
+        return await new Promise((resolve) => {
+            const onReady = () => {
+                video.removeEventListener('loadedmetadata', onReady);
+                const p = video.play();
+                if (p && p.catch) p.catch(() => { });
+                videoReady = true;
+                mirror = facing === 'user';
+                syncMirrorBtn();
+                errorCover.hidden = true;
+                hideCover();
+                resize();
+                setBadge('ready', '就绪');
+                resolve(true);
+            };
+            if (video.readyState >= 1 && video.videoWidth) onReady();
+            else video.addEventListener('loadedmetadata', onReady, { once: true });
+            setTimeout(() => {
+                if (!videoReady && video.videoWidth) onReady();
+            }, 1200);
         });
-        const points = new THREE.Points(geom, mat);
-        points.userData.base = base;
-        points.userData.phase = phase;
-        group.add(points);
-        return group;
     }
 
-    /* =============== 依赖：face-api.js =============== */
+    /* =============== 依赖：face-api =============== */
     function ensureFace() {
         if (modelsReady) return Promise.resolve();
-        if (faceLoading) return faceLoading;
+        if (modelsLoading) return modelsLoading;
 
-        faceLoading = (async () => {
+        modelsLoading = (async () => {
             setBadge('warn', '加载追踪模型');
             toast('首次使用需加载人脸模型，约 2-5 秒…', 4000);
 
@@ -531,41 +323,55 @@
             faceapi = window.faceapi;
             if (!faceapi) throw new Error('face-api 未就绪');
 
-            // WebGL 后端在部分设备/浏览器上初始化会失败甚至挂起：
-            // 加超时兜底，失败就退回 CPU 后端，保证追踪功能仍然可用。
             const tf = faceapi.tf;
+            const withTimeout = (p, ms, label) => Promise.race([
+                p,
+                new Promise((_, rej) => setTimeout(() => rej(new Error(label || 'timeout')), ms)),
+            ]);
+
+            // 后端探测：只 setBackend('webgl') 不够，部分环境会「假成功」但算子跑不动
+            if (/[?&]cpu=1/.test(location.search)) preferCpu = true;
             let usingGpu = false;
             try {
-                usingGpu = await Promise.race([
-                    tf.setBackend('webgl'),
-                    new Promise((res) => setTimeout(() => res(false), 4000)),
-                ]);
+                if (preferCpu) throw new Error('forced cpu');
+                usingGpu = await withTimeout(tf.setBackend('webgl'), 5000, 'webgl-init');
+                if (usingGpu) {
+                    await withTimeout(tf.ready(), 4000, 'webgl-ready');
+                    // 真正跑一次卷积：有些环境 WebGL「假可用」，检测会永久卡住
+                    const out = await withTimeout((async () => {
+                        const x = tf.tensor4d([1, 2, 3, 4], [1, 2, 2, 1]);
+                        const k = tf.tensor4d([1], [1, 1, 1, 1]);
+                        const y = tf.conv2d(x, k, 1, 'same');
+                        const data = await y.data();
+                        x.dispose(); k.dispose(); y.dispose();
+                        return data;
+                    })(), 6000, 'webgl-conv');
+                    usingGpu = Math.abs(out[3] - 4) < 1e-3;
+                }
             } catch (err) {
                 usingGpu = false;
             }
             if (!usingGpu) {
                 await tf.setBackend('cpu').catch(() => { });
+                await withTimeout(tf.ready(), 8000, 'cpu-ready').catch(() => { });
                 console.info('[tf] 使用 CPU 后端');
             }
-            await Promise.race([tf.ready(), new Promise((res) => setTimeout(res, 4000))]);
 
             let lastErr = null;
             let ok = false;
             for (const base of CDN.model) {
                 try {
-                    // 两个模型并行下载；关键点优先用体积只有 1/4 的 tiny 版本
-                    await Promise.all([
+                    // 关键点用完整版（精度更高，眉毛/眼睛更准），失败再退 tiny
+                    await withTimeout(Promise.all([
                         faceapi.nets.tinyFaceDetector.loadFromUri(base),
                         (async () => {
                             try {
-                                await faceapi.nets.faceLandmark68TinyNet.loadFromUri(base);
-                                useTinyLandmarks = true;
+                                await withTimeout(faceapi.nets.faceLandmark68Net.loadFromUri(base), 25000, 'landmark');
                             } catch (err) {
-                                await faceapi.nets.faceLandmark68Net.loadFromUri(base);
-                                useTinyLandmarks = false;
+                                await withTimeout(faceapi.nets.faceLandmark68TinyNet.loadFromUri(base), 25000, 'landmark-tiny');
                             }
                         })(),
-                    ]);
+                    ]), 30000, 'models');
                     ok = true;
                     break;
                 } catch (err) {
@@ -574,25 +380,25 @@
             }
             if (!ok) throw lastErr || new Error('模型加载失败');
 
-            const inputSize = Math.min(view.cw, view.ch) < 380 ? 224 : 320;
+            const inputSize = Math.min(view.cw, view.ch) < 380 ? 256 : 320;
             detectorOptions = new faceapi.TinyFaceDetectorOptions({
                 inputSize,
                 scoreThreshold: CFX.scoreThreshold,
             });
 
             detectCanvas = document.createElement('canvas');
-            detectCtx = detectCanvas.getContext('2d', { willReadFrequently: false });
+            detectCtx = detectCanvas.getContext('2d');
 
             modelsReady = true;
             setBadge('ready', '就绪');
         })().catch((err) => {
-            faceLoading = null;
+            modelsLoading = null;
             modelsReady = false;
             setBadge('warn', '模型加载失败');
             throw err;
         });
 
-        return faceLoading;
+        return modelsLoading;
     }
 
     /* =============== 特效切换 =============== */
@@ -605,10 +411,7 @@
         });
     }
 
-    function needsFace() {
-        return currentFx !== 'none';
-    }
-
+    let fxToken = 0;
     async function setFx(name) {
         if (!(name in FX_NAMES)) return;
         if (name === currentFx) return;
@@ -628,10 +431,6 @@
         try {
             await ensureFace();
             if (token !== fxToken) return;
-            if (FX_3D.includes(name)) {
-                await ensureThree();
-                if (token !== fxToken) return;
-            }
         } catch (err) {
             if (token !== fxToken) return;
             console.warn('[fx] 依赖加载失败', err);
@@ -643,7 +442,6 @@
     }
 
     /* =============== 坐标映射 =============== */
-    // 归一化视频坐标 -> 画布 CSS 像素（含镜像）
     function projectPoint(nx, ny) {
         let x = cameraMap.ox + nx * cameraMap.vw * cameraMap.scale;
         const y = cameraMap.oy + ny * cameraMap.vh * cameraMap.scale;
@@ -662,7 +460,6 @@
         };
     }
 
-    // 画布像素矩形 -> 视频像素矩形（用于取原始像素做马赛克/模糊）
     function unprojectRect(x, y, w, h) {
         let x0 = x;
         let x1 = x + w;
@@ -687,12 +484,32 @@
     /* =============== 人脸检测 =============== */
     function maybeDetect(now) {
         if (!modelsReady || detecting || !videoReady || paused) return;
-        if (!needsFace()) return;
+        if (!FX_NEEDS_FACE.includes(currentFx)) return;
         if (now - lastDetectAt < detectInterval) return;
         if (video.readyState < 2 || !video.videoWidth) return;
 
         detecting = true;
+        detectAttempts++;
         const started = performance.now();
+        const gen = detectAttempts;
+        clearTimeout(detectTimer);
+        // 看门狗：单次推理超过 9s 视为卡死，连续两次就把 WebGL 换掉重新加载
+        detectTimer = setTimeout(() => {
+            if (gen !== detectAttempts) return;
+            detecting = false;
+            lastDetectAt = performance.now();
+            detectSlow++;
+            if (detectSlow >= 2 && faceapi && faceapi.tf.getBackend() !== 'cpu') {
+                preferCpu = true;
+                modelsReady = false;
+                modelsLoading = null;
+                detectSlow = 0;
+                faceapi.tf.setBackend('cpu')
+                    .then(() => faceapi.tf.ready())
+                    .then(() => ensureFace())
+                    .catch(() => { });
+            }
+        }, 9000);
 
         const vw = video.videoWidth;
         const vh = video.videoHeight;
@@ -703,45 +520,53 @@
             detectCanvas.height = dh;
         }
         detectCtx.drawImage(video, 0, 0, dw, dh);
-        // 注意：face-api 返回的坐标是「输入画布」的像素坐标，
-        // 必须用 dw/dh 归一化，用 video 原始尺寸会整体缩一半。
-        const inputW = dw;
-        const inputH = dh;
 
-        inflight = faceapi
+        faceapi
             .detectSingleFace(detectCanvas, detectorOptions)
-            .withFaceLandmarks(useTinyLandmarks)
+            .withFaceLandmarks()
             .then((res) => {
                 if (!res) return;
+                detectHits++;
                 const box = res.detection.box;
-                rawTrack = {
+                const next = {
                     box: {
-                        x: box.x / inputW,
-                        y: box.y / inputH,
-                        w: box.width / inputW,
-                        h: box.height / inputH,
+                        x: box.x / dw,
+                        y: box.y / dh,
+                        w: box.width / dw,
+                        h: box.height / dh,
                     },
-                    pts: res.landmarks.positions.map((p) => ({ x: p.x / inputW, y: p.y / inputH })),
+                    pts: res.landmarks.positions.map((p) => ({ x: p.x / dw, y: p.y / dh })),
                     at: performance.now(),
                 };
+                // 异常跳变（换人 / 误检）丢弃这一帧，避免画面猛地抖一下
+                if (rawTrack && cameraMap.vw) {
+                    const prevW = rawTrack.box.w * cameraMap.vw * cameraMap.scale;
+                    const dist = Math.hypot(next.box.x - rawTrack.box.x, next.box.y - rawTrack.box.y)
+                        * cameraMap.vw * cameraMap.scale;
+                    if (dist > Math.max(140, prevW * 1.6)) return;
+                }
+                rawTrack = next;
             })
             .catch((err) => {
                 if (!err || !/aborted/i.test(err.message || '')) console.warn('[detect]', err && err.message);
             })
             .finally(() => {
+                if (gen !== detectAttempts) return;
+                clearTimeout(detectTimer);
                 detecting = false;
+                detectSlow = 0;
                 lastDetectAt = performance.now();
                 lastDetectionCost = lastDetectAt - started;
-                // 自适应间隔：慢就降频，快就提频
                 if (lastDetectionCost > 55) detectInterval = clamp(detectInterval + 30, CFX.detectIntervalMin, CFX.detectIntervalMax);
                 else if (lastDetectionCost < 26) detectInterval = clamp(detectInterval - 10, CFX.detectIntervalMin, CFX.detectIntervalMax);
-                inflight = null;
             });
     }
 
-    /* =============== 追踪平滑 =============== */
+    /* =============== 追踪平滑（自适应 + 轻度前瞻） =============== */
     function updateTracking(dt) {
-        const fresh = rawTrack && performance.now() - rawTrack.at < CFX.lostGrace;
+        // 推理越慢，允许的「没新结果」时间就越长，否则低端机会不停闪断
+        const grace = Math.max(CFX.lostGrace, lastDetectionCost + detectInterval + 400);
+        const fresh = rawTrack && performance.now() - rawTrack.at < grace;
         if (!fresh) {
             if (soft) {
                 soft = null;
@@ -758,21 +583,29 @@
         if (!soft || soft.pts.length !== target.pts.length) {
             soft = target;
         } else {
-            const t = 1 - Math.pow(1 - CFX.smooth, clamp(dt, 1, 50) / 16.67);
-            soft.box.x = lerp(soft.box.x, target.box.x, t);
-            soft.box.y = lerp(soft.box.y, target.box.y, t);
-            soft.box.w = lerp(soft.box.w, target.box.w, t);
-            soft.box.h = lerp(soft.box.h, target.box.h, t);
+            const base = 1 - Math.pow(1 - CFX.smooth, clamp(dt, 1, 50) / 16.67);
+            const faceW = Math.hypot(target.pts[16].x - target.pts[0].x, target.pts[16].y - target.pts[0].y) || 100;
+
+            // 动得越快越跟手，静止时更稳；再往前多看一点抵消延迟
             for (let i = 0; i < soft.pts.length; i++) {
-                soft.pts[i].x = lerp(soft.pts[i].x, target.pts[i].x, t);
-                soft.pts[i].y = lerp(soft.pts[i].y, target.pts[i].y, t);
+                const from = soft.pts[i];
+                const to = target.pts[i];
+                const dx = to.x - from.x;
+                const dy = to.y - from.y;
+                const dist = Math.hypot(dx, dy);
+                const a = clamp(base + (dist / faceW) * 0.7, base, 0.94);
+                from.x += dx * a * 1.1;
+                from.y += dy * a * 1.1;
             }
+            ['x', 'y', 'w', 'h'].forEach((k) => {
+                soft.box[k] = lerp(soft.box[k], target.box[k], Math.min(0.95, base * 1.15));
+            });
         }
 
         if (currentFx !== 'none') setBadge('tracking', '追踪中');
     }
 
-    /* =============== 2D 隐私特效 =============== */
+    /* =============== 通用绘制工具 =============== */
     function roundRect(c, x, y, w, h, r) {
         const rr = Math.min(r, w / 2, h / 2);
         c.beginPath();
@@ -784,15 +617,84 @@
         c.closePath();
     }
 
+    function centroid(pts, from, to) {
+        let x = 0;
+        let y = 0;
+        for (let i = from; i <= to; i++) {
+            x += pts[i].x;
+            y += pts[i].y;
+        }
+        const n = to - from + 1;
+        return { x: x / n, y: y / n };
+    }
+
+    function boundsOf(pts, from, to) {
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (let i = from; i <= to; i++) {
+            minX = Math.min(minX, pts[i].x);
+            maxX = Math.max(maxX, pts[i].x);
+            minY = Math.min(minY, pts[i].y);
+            maxY = Math.max(maxY, pts[i].y);
+        }
+        return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+    }
+
+    // 面部几何（屏幕像素）
+    function faceInfo() {
+        const pts = soft.pts;
+        const box = soft.box;
+        const le = centroid(pts, 36, 41);
+        const re = centroid(pts, 42, 47);
+        const a = le.x <= re.x ? le : re;
+        const b = le.x <= re.x ? re : le;
+        const midX = (le.x + re.x) / 2;
+        const midY = (le.y + re.y) / 2;
+        const faceW = Math.max(24, Math.hypot(pts[16].x - pts[0].x, pts[16].y - pts[0].y));
+        const roll = Math.atan2(b.y - a.y, b.x - a.x);
+        const eyeDist = Math.max(12, Math.hypot(re.x - le.x, re.y - le.y));
+        const yaw = clamp((pts[30].x - (box.x + box.w / 2)) / (box.w * 0.16), -1, 1);
+        return { pts, box, le, re, midX, midY, faceW, roll, yaw, eyeDist };
+    }
+
+    /* =============== 视频帧 =============== */
+    function drawVideo() {
+        if (!videoReady || video.readyState < 2) return;
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        if (!vw || !vh) return;
+
+        cameraMap.vw = vw;
+        cameraMap.vh = vh;
+        const scale = Math.max(view.cw / vw, view.ch / vh);
+        cameraMap.scale = scale;
+        cameraMap.ox = (view.cw - vw * scale) / 2;
+        cameraMap.oy = (view.ch - vh * scale) / 2;
+
+        ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+        ctx.clearRect(0, 0, view.cw, view.ch);
+        ctx.save();
+        if (mirror) {
+            ctx.translate(view.cw, 0);
+            ctx.scale(-1, 1);
+        }
+        ctx.drawImage(video, cameraMap.ox, cameraMap.oy, vw * scale, vh * scale);
+        ctx.restore();
+        ctx.imageSmoothingEnabled = true;
+    }
+
+    /* =============== 2D 隐私特效 =============== */
     function drawPrivacyFx() {
-        if (!soft || !soft.box || !video.videoWidth) return;
+        if (!soft) return;
         const b = soft.box;
         const padX = b.w * 0.06;
         const padY = b.h * 0.09;
-        let x0 = Math.max(0, b.x - padX);
-        let y0 = Math.max(0, b.y - padY);
-        let x1 = Math.min(view.cw, b.x + b.w + padX);
-        let y1 = Math.min(view.ch, b.y + b.h + padY);
+        const x0 = Math.max(0, b.x - padX);
+        const y0 = Math.max(0, b.y - padY);
+        const x1 = Math.min(view.cw, b.x + b.w + padX);
+        const y1 = Math.min(view.ch, b.y + b.h + padY);
         const w = x1 - x0;
         const h = y1 - y0;
         if (w < 8 || h < 8) return;
@@ -816,116 +718,552 @@
         roundRect(ctx, x0, y0, w, h, Math.min(w, h) * 0.22);
         ctx.clip();
         ctx.imageSmoothingEnabled = isBlur;
-        if (!isBlur) ctx.globalAlpha = 1;
         ctx.drawImage(scratch, 0, 0, sw, sh, x0, y0, w, h);
         ctx.imageSmoothingEnabled = true;
         ctx.restore();
     }
 
-    /* =============== 3D 更新 =============== */
-    function centroid(pts, from, to) {
-        let x = 0;
-        let y = 0;
-        for (let i = from; i <= to; i++) {
-            x += pts[i].x;
-            y += pts[i].y;
+    /* ==========================================================
+       Sigma 脸：整行重映射（方下颌 + 长下巴）+ 眼睛压扁 + 眉毛一挑一压
+       ========================================================== */
+    function sigmaScale(tf) {
+        // tf: 0 = 检测框顶部（额头），1 = 下巴；>1 进入脖子
+        const K = [
+            [0.00, 1.00], [0.32, 0.99], [0.46, 1.02], [0.58, 1.10],
+            [0.70, 1.22], [0.80, 1.29], [0.90, 1.26], [1.00, 1.14],
+        ];
+        if (tf <= 0) return 1;
+        if (tf > 1) return lerp(1.14, 1, clamp((tf - 1) / 0.25, 0, 1));
+        for (let i = 0; i < K.length - 1; i++) {
+            const t0 = K[i][0];
+            const t1 = K[i + 1][0];
+            if (tf <= t1) return lerp(K[i][1], K[i + 1][1], (tf - t0) / (t1 - t0 || 1));
         }
-        const n = to - from + 1;
-        return { x: x / n, y: y / n };
+        return 1.14;
     }
 
-    function update3D(now) {
-        if (!renderer) return;
-        const name = currentFx;
-        Object.keys(objects).forEach((k) => { objects[k].visible = false; });
-
-        if (!FX_3D.includes(name) || !soft || soft.pts.length < 68) return;
-        const g = objects[name];
-        if (!g) return;
-
-        const pts = soft.pts;
-        const box = soft.box;
-        const le = centroid(pts, 36, 41);
-        const re = centroid(pts, 42, 47);
-        const midX = (le.x + re.x) / 2;
-        const midY = (le.y + re.y) / 2;
-        const faceW = Math.max(24, Math.hypot(pts[16].x - pts[0].x, pts[16].y - pts[0].y));
-        // 镜像后「模型里的右眼」会跑到画面左侧，必须先按屏幕左右重新排序，
-        // 否则 atan2 会直接算出 ±180°，把饰品整个倒过来。
-        const a = le.x <= re.x ? le : re;
-        const b = le.x <= re.x ? re : le;
-        const roll = Math.atan2(b.y - a.y, b.x - a.x);
-        const nose = pts[30];
-        const yaw = clamp((nose.x - (box.x + box.w / 2)) / (box.w * 0.16), -1, 1);
-        const pitch = clamp((nose.y - midY) / (faceW * 0.5), -1, 1);
-
-        g.visible = true;
-        const s = faceW / 100;
-        let anchorX = midX;
-        let anchorY = midY;
-        let z = 8;
-
-        // 用「眼距」推算额头位置，比依赖检测框顶边更稳（脸被裁切时也不会跑偏）
-        if (name === 'catEars') anchorY = midY - faceW * 0.47;
-        if (name === 'crown') {
-            anchorY = midY - faceW * 0.5 + Math.sin(now * 0.0022) * 1.6 * s;
-        }
-        if (name === 'glasses') {
-            anchorY = midY + (box.h * 0.02);
-            z = 9;
-        }
-        if (name === 'particles') {
-            z = 7;
-            animateParticles(g, now);
-        }
-
-        g.position.set(anchorX - view.cw / 2 + yaw * faceW * 0.06, view.ch / 2 - anchorY, z);
-        g.scale.setScalar(s);
-        g.rotation.set(-pitch * 0.22 - 0.05, yaw * 0.5, roll * (name === 'particles' ? 0.35 : 0.85));
+    function sigmaGrow(tf) {
+        // 下巴往下长一点，σ 脸才够方
+        if (tf <= 0.62) return 1;
+        if (tf <= 1) return 1 + (tf - 0.62) * 0.5;
+        return lerp(1.19, 1, clamp((tf - 1) / 0.25, 0, 1));
     }
 
-    function animateParticles(group, now) {
-        const points = group.children[0];
-        const base = points.userData.base;
-        const phase = points.userData.phase;
-        const arr = points.geometry.attributes.position.array;
-        const t = now * 0.001;
-        for (let i = 0; i < arr.length / 3; i++) {
-            const ph = phase[i * 2];
-            const sp = phase[i * 2 + 1];
-            arr[i * 3] = base[i * 3] + Math.sin(t * sp + ph) * 7;
-            arr[i * 3 + 1] = base[i * 3 + 1] + Math.sin(t * sp * 1.3 + ph * 1.7) * 9;
-            arr[i * 3 + 2] = base[i * 3 + 2] + Math.cos(t * sp * 0.8 + ph) * 6;
+    // 像素级平滑形变：在 1/2 分辨率上做位移场采样，位移在 x 方向连续，
+    // 不会有贴图接缝/折痕，最后放大回原尺寸（自带柔化）
+    const bufHalf = document.createElement('canvas');
+    const bufHalfOut = document.createElement('canvas');
+
+    function sigmaWarp(dst, src, snapW, snapH, faceLeftS, faceTopS, faceWS, faceHS) {
+        const SC = 0.5;
+        const W = Math.max(8, Math.round(snapW * SC));
+        const H = Math.max(8, Math.round(snapH * SC));
+        if (bufHalf.width !== W || bufHalf.height !== H) {
+            bufHalf.width = W;
+            bufHalf.height = H;
+            bufHalfOut.width = W;
+            bufHalfOut.height = H;
         }
-        points.geometry.attributes.position.needsUpdate = true;
-        points.material.opacity = 0.72 + Math.sin(t * 2) * 0.12;
+        const hctx = bufHalf.getContext('2d', { willReadFrequently: true });
+        hctx.clearRect(0, 0, W, H);
+        hctx.imageSmoothingEnabled = true;
+        hctx.imageSmoothingQuality = 'high';
+        hctx.drawImage(src, 0, 0, snapW, snapH, 0, 0, W, H);
+
+        const tA = performance.now();
+        const srcData = hctx.getImageData(0, 0, W, H).data;
+        const octx = bufHalfOut.getContext('2d');
+        if (!imgOut || imgOut.width !== W || imgOut.height !== H) imgOut = octx.createImageData(W, H);
+        const out = imgOut;
+        const o = out.data;
+        const tB = performance.now();
+
+        const cx = (faceLeftS + faceWS / 2) * SC;
+        const top = faceTopS * SC;
+        const hw = (faceWS / 2) * SC;
+        const hh = faceHS * SC;
+        const fade = hw * 0.62;     // 横向淡出带，落在头发上
+        const padW = snapW * SC;
+
+        // 纵向：源行 → 目标行的累积映射，再求逆，得到「目标行取哪一行」
+        const grow = new Float32Array(H);
+        let sum = 0;
+        for (let y = 0; y < H; y++) {
+            grow[y] = sigmaGrow((y - top) / hh);
+            sum += grow[y];
+        }
+        const ky = H / sum;
+        const cum = new Float32Array(H + 1);
+        for (let y = 0; y < H; y++) cum[y + 1] = cum[y] + grow[y] * ky;
+        const srcRow = new Float32Array(H);
+        let p = 0;
+        for (let y = 0; y < H; y++) {
+            const target = y + 0.5;
+            while (p < H - 1 && cum[p + 1] <= target) p++;
+            const span = cum[p + 1] - cum[p] || 1;
+            srcRow[y] = p + Math.min(0.999, (target - cum[p]) / span);
+        }
+
+        for (let y = 0; y < H; y++) {
+            const tf = (y - top) / hh;
+            const scol = sigmaScale(tf);
+            const syF = Math.min(H - 1, Math.max(0, srcRow[y]));
+            const sy = syF | 0;
+            const row0 = sy * W * 4;
+            const oRow = y * W * 4;
+
+            // 不变形的行直接整行拷贝（额头、头发），省掉逐像素采样
+            if (Math.abs(scol - 1) < 0.004 && Math.abs(syF - y) < 0.75) {
+                o.set(srcData.subarray(row0, row0 + W * 4), oRow);
+                continue;
+            }
+
+            for (let x = 0; x < W; x++) {
+                const u = x - cx;
+                const au = u < 0 ? -u : u;
+                let k = 1;
+                if (au <= hw) k = scol;
+                else if (au <= hw + fade) {
+                    const t = (au - hw) / fade;
+                    const e = 1 - (t * t * (3 - 2 * t));
+                    k = 1 + (scol - 1) * e;
+                }
+                let sx = (cx + u / k) | 0;
+                if (sx < 0) sx = 0;
+                else if (sx >= W) sx = W - 1;
+                const i0 = row0 + sx * 4;
+                const j = oRow + x * 4;
+                o[j] = srcData[i0];
+                o[j + 1] = srcData[i0 + 1];
+                o[j + 2] = srcData[i0 + 2];
+                o[j + 3] = 255;
+            }
+        }
+        const tC = performance.now();
+        octx.putImageData(out, 0, 0);
+        const tD = performance.now();
+        dst.imageSmoothingEnabled = true;
+        dst.imageSmoothingQuality = 'high';
+        dst.drawImage(bufHalfOut, 0, 0, W, H, 0, 0, snapW, snapH);
+        if (window.__arProf) {
+            window.__arProf.push([+(tB - tA).toFixed(1), +(tC - tB).toFixed(1), +(tD - tC).toFixed(1), +(performance.now() - tD).toFixed(1)]);
+        }
+    }
+    let imgOut = null;
+
+    function ensureBuf(cv, w, h) {
+        const W = Math.max(1, Math.round(w));
+        const H = Math.max(1, Math.round(h));
+        if (cv.width !== W || cv.height !== H) {
+            cv.width = W;
+            cv.height = H;
+        }
     }
 
-    /* =============== 主循环 =============== */
-    function drawVideo() {
-        if (!videoReady || video.readyState < 2) return;
-        const vw = video.videoWidth;
-        const vh = video.videoHeight;
-        if (!vw || !vh) return;
+    // 取一块源区域，旋转/缩放后画到目标 ctx，并用软边遮罩羽化边缘
+    // erase = true 时先在同一遮罩范围内挖掉底图，避免「原眼睛 + 压扁眼睛」叠影
+    function drawSoftPatch(dst, box, drawFn, feather, erase) {
+        const w = Math.round(box.w);
+        const h = Math.round(box.h);
+        if (w < 6 || h < 6) return;
+        const key = w + 'x' + h;
+        let item = partPool[key];
+        if (!item) {
+            if (Object.keys(partPool).length > 16) {
+                Object.keys(partPool).forEach((kk) => delete partPool[kk]);
+            }
+            const cv = document.createElement('canvas');
+            cv.width = w;
+            cv.height = h;
+            item = { canvas: cv, ctx: cv.getContext('2d') };
+            partPool[key] = item;
+        }
+        const c = item.ctx;
+        c.setTransform(1, 0, 0, 1, 0, 0);
+        c.clearRect(0, 0, w, h);
+        drawFn(c, w, h);
 
-        cameraMap.vw = vw;
-        cameraMap.vh = vh;
-        const scale = Math.max(view.cw / vw, view.ch / vh);
-        cameraMap.scale = scale;
-        cameraMap.ox = (view.cw - vw * scale) / 2;
-        cameraMap.oy = (view.ch - vh * scale) / 2;
+        // 椭圆羽化：在单位圆空间里做渐变，保证椭圆边界处 alpha 正好为 0
+        c.save();
+        c.globalCompositeOperation = 'destination-in';
+        c.translate(w / 2, h / 2);
+        c.scale(w / 2, h / 2);
+        const n = 0.55 + (feather || 0.26) * 0.8;
+        const gg = c.createRadialGradient(0, 0, n * 0.55, 0, 0, 1);
+        gg.addColorStop(0, 'rgba(255,255,255,1)');
+        gg.addColorStop(0.7, 'rgba(255,255,255,0.92)');
+        gg.addColorStop(1, 'rgba(255,255,255,0)');
+        c.fillStyle = gg;
+        c.beginPath();
+        c.arc(0, 0, 1, 0, Math.PI * 2);
+        c.fill();
+        c.restore();
 
-        ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
-        ctx.clearRect(0, 0, view.cw, view.ch);
+        if (erase) {
+            dst.save();
+            dst.globalCompositeOperation = 'destination-out';
+            dst.drawImage(item.canvas, 0, 0, w, h, box.x, box.y, box.w, box.h);
+            dst.restore();
+        }
+        dst.drawImage(item.canvas, 0, 0, w, h, box.x, box.y, box.w, box.h);
+    }
+
+    function drawSigma() {
+        if (!soft) return;
+        const t0 = performance.now();
+        const f = faceInfo();
+        const dpr = view.dpr;
+        const b = f.box;
+
+        // 形变区域：横向给外扩留位置，纵向带上脖子
+        const padX = b.w * 0.32;
+        const padTop = b.h * 0.12;
+        const padBottom = b.h * 0.32;
+        let regionX = Math.max(0, b.x - padX);
+        let regionY = Math.max(0, b.y - padTop);
+        let regionW = Math.min(view.cw, b.x + b.w + padX) - regionX;
+        let regionH = Math.min(view.ch, b.y + b.h + padBottom) - regionY;
+
+        const snapW = Math.round(regionW * dpr);
+        const snapH = Math.round(regionH * dpr);
+        if (snapW < 16 || snapH < 16) return;
+
+        ensureBuf(bufSnap, snapW, snapH);
+        const sctx = bufSnap.getContext('2d');
+        sctx.setTransform(1, 0, 0, 1, 0, 0);
+        sctx.clearRect(0, 0, snapW, snapH);
+        sctx.drawImage(layer, regionX * dpr, regionY * dpr, snapW, snapH, 0, 0, snapW, snapH);
+
+        const toSX = (cssX) => (cssX - regionX) * dpr;
+        const toSY = (cssY) => (cssY - regionY) * dpr;
+        const faceLeftS = toSX(b.x);
+        const faceTopS = toSY(b.y);
+        const faceWS = b.w * dpr;
+        const faceHS = b.h * dpr;
+
+        ensureBuf(bufPatch, snapW, snapH);
+        const pctx = bufPatch.getContext('2d');
+        pctx.setTransform(1, 0, 0, 1, 0, 0);
+        pctx.clearRect(0, 0, snapW, snapH);
+
+        // 1) 方下颌 + 长下巴
+        sigmaWarp(pctx, bufSnap, snapW, snapH, faceLeftS, faceTopS, faceWS, faceHS);
+
+        // 2) 眼睛压扁
+        const SQUASH = 1.45;   // 眼睛压扁倍率
+        [[36, 41], [42, 47]].forEach(([from, to]) => {
+            const eb = boundsOf(f.pts, from, to);
+            const cx = eb.x + eb.w / 2;
+            const cy = eb.y + eb.h / 2;
+            const rw = eb.w * 1.7;
+            const rh = eb.h * 2.0;
+            const srcH = rh * SQUASH;
+            drawSoftPatch(
+                pctx,
+                { x: toSX(cx - rw / 2), y: toSY(cy - rh / 2), w: rw * dpr, h: rh * dpr },
+                (c, w, h) => {
+                    // 取样上下更高的范围再压回原框：整块不透明覆盖，不会留洞
+                    c.drawImage(bufSnap,
+                        toSX(cx - rw / 2), toSY(cy - srcH / 2), rw * dpr, srcH * dpr,
+                        0, 0, w, h);
+                },
+                0.2
+            );
+        });
+
+        // 3) 眉毛：屏幕左侧外端上挑、右侧外端下压（σ 表情）
+        const browL = centroid(f.pts, 17, 21);
+        const browR = centroid(f.pts, 22, 26);
+        // [眉毛中心, 垂直位移, 旋转角]
+        const pairs = browL.x <= browR.x
+            ? [[browL, -0.036, 0.055], [browR, 0.03, -0.05]]
+            : [[browR, -0.036, 0.055], [browL, 0.03, -0.05]];
+        pairs.forEach(([p, dy, angle]) => {
+            const rw = f.faceW * 0.42;
+            const rh = f.faceW * 0.17;
+            const shift = dy * f.faceW;
+            const px = clamp(p.x, b.x + rw * 0.5, b.x + b.w - rw * 0.5);
+            drawSoftPatch(
+                pctx,
+                { x: toSX(px - rw / 2), y: toSY(p.y + shift - rh / 2), w: rw * dpr, h: rh * dpr },
+                (c, w, h) => {
+                    // 取原位置的眉毛，旋转后放大 1.15 倍盖满整个框（避免露角）
+                    c.save();
+                    c.translate(w / 2, h / 2);
+                    c.rotate(angle);
+                    c.scale(1.1, 1.1);
+                    c.drawImage(bufSnap,
+                        toSX(px - rw / 2), toSY(p.y - rh / 2), rw * dpr, rh * dpr,
+                        -w / 2, -h / 2, w, h);
+                    c.restore();
+                },
+                0.62
+            );
+        });
+
+        // 4) 贴回画面
+        ctx.drawImage(bufPatch, 0, 0, snapW, snapH, regionX, regionY, regionW, regionH);
+        sigmaCost = sigmaCost * 0.9 + (performance.now() - t0) * 0.1;
+    }
+
+    /* ==========================================================
+       伪 3D 饰品：2D 绘制 + 渐变高光，用旋转/斜切模拟立体
+       本地坐标：人脸宽 = 100，y 向下为正
+       ========================================================== */
+    function withSprite(f, anchorX, anchorY, fn) {
+        const s = f.faceW / 100;
         ctx.save();
-        if (mirror) {
-            ctx.translate(view.cw, 0);
-            ctx.scale(-1, 1);
-        }
-        ctx.drawImage(video, cameraMap.ox, cameraMap.oy, vw * scale, vh * scale);
+        ctx.translate(anchorX, anchorY);
+        ctx.rotate(f.roll);
+        ctx.transform(1, 0, -f.yaw * 0.22, 1, 0, 0);   // 斜切模拟转头
+        ctx.scale(s, s);
+        fn(ctx, f);
         ctx.restore();
     }
 
+    function drawCatEars(f, now) {
+        const anchorY = f.midY - f.faceW * 0.47;
+        withSprite(f, f.midX, anchorY, (c) => {
+            const bob = Math.sin(now * 0.002) * 1.2;
+
+            // 投影
+            c.save();
+            const sg = c.createRadialGradient(0, 6 + bob, 2, 0, 6 + bob, 52);
+            sg.addColorStop(0, 'rgba(0,0,0,0.22)');
+            sg.addColorStop(1, 'rgba(0,0,0,0)');
+            c.fillStyle = sg;
+            c.beginPath();
+            c.ellipse(0, 8 + bob, 50, 12, 0, 0, Math.PI * 2);
+            c.fill();
+            c.restore();
+
+            [-1, 1].forEach((side) => {
+                c.save();
+                c.translate(side * 21, 2 + bob);
+                c.rotate(side * 0.26);
+
+                const g = c.createLinearGradient(0, -34, 0, 6);
+                g.addColorStop(0, '#ffa8cb');
+                g.addColorStop(0.55, '#ff6fae');
+                g.addColorStop(1, '#e23a76');
+                c.fillStyle = g;
+                c.beginPath();
+                c.moveTo(-15, 0);
+                c.quadraticCurveTo(-13, -22, -2.5, -34);
+                c.quadraticCurveTo(9, -22, 15, 0);
+                c.quadraticCurveTo(0, 7, -15, 0);
+                c.closePath();
+                c.fill();
+                c.strokeStyle = 'rgba(255,255,255,0.35)';
+                c.lineWidth = 1.1;
+                c.stroke();
+
+                const ig = c.createLinearGradient(0, -22, 0, 2);
+                ig.addColorStop(0, 'rgba(255,228,238,0.95)');
+                ig.addColorStop(1, 'rgba(255,168,200,0.92)');
+                c.fillStyle = ig;
+                c.beginPath();
+                c.moveTo(-9, -1);
+                c.quadraticCurveTo(-8, -15, -1.5, -24);
+                c.quadraticCurveTo(5, -15, 9, -1);
+                c.quadraticCurveTo(0, 3, -9, -1);
+                c.closePath();
+                c.fill();
+                c.restore();
+            });
+        });
+    }
+
+    function drawCrown(f, now) {
+        const anchorY = f.midY - f.faceW * 0.5 + Math.sin(now * 0.0022) * 1.6;
+        withSprite(f, f.midX, anchorY, (c) => {
+            const halo = c.createRadialGradient(0, -4, 6, 0, -4, 50);
+            halo.addColorStop(0, 'rgba(255,214,102,0.32)');
+            halo.addColorStop(1, 'rgba(255,214,102,0)');
+            c.fillStyle = halo;
+            c.beginPath();
+            c.ellipse(0, -4, 50, 38, 0, 0, Math.PI * 2);
+            c.fill();
+
+            // 冠圈
+            const bandG = c.createLinearGradient(0, -16, 0, 8);
+            bandG.addColorStop(0, '#fff3b8');
+            bandG.addColorStop(0.45, '#ffd34d');
+            bandG.addColorStop(1, '#c8871a');
+            c.strokeStyle = bandG;
+            c.lineWidth = 7;
+            c.beginPath();
+            c.ellipse(0, -4, 27, 10, 0, 0.1 * Math.PI, 0.9 * Math.PI, false);
+            c.stroke();
+
+            // 五根尖角
+            for (let i = -2; i <= 2; i++) {
+                const x = i * 12.5;
+                const baseY = -6 - Math.sqrt(Math.max(0, 1 - Math.pow(i * 12.5 / 27, 2))) * 8;
+                const hh = i === 0 ? 26 : (Math.abs(i) === 2 ? 16 : 21);
+                const g2 = c.createLinearGradient(x - 6, baseY - hh, x + 6, baseY);
+                g2.addColorStop(0, '#fff6c4');
+                g2.addColorStop(0.5, '#ffd14a');
+                g2.addColorStop(1, '#c9871a');
+                c.fillStyle = g2;
+                c.beginPath();
+                c.moveTo(x - 6.5, baseY + 2);
+                c.lineTo(x, baseY - hh);
+                c.lineTo(x + 6.5, baseY + 2);
+                c.closePath();
+                c.fill();
+
+                if (i !== 0) {
+                    c.fillStyle = i % 2 === 0 ? '#ff3f6e' : '#57d2ff';
+                    c.beginPath();
+                    c.arc(x, baseY + 5, 2.6, 0, Math.PI * 2);
+                    c.fill();
+                    c.fillStyle = 'rgba(255,255,255,0.8)';
+                    c.beginPath();
+                    c.arc(x - 0.8, baseY + 4.2, 0.9, 0, Math.PI * 2);
+                    c.fill();
+                }
+            }
+
+            c.fillStyle = '#ff3f6e';
+            c.beginPath();
+            c.arc(0, -2, 3.6, 0, Math.PI * 2);
+            c.fill();
+            c.fillStyle = 'rgba(255,255,255,0.85)';
+            c.beginPath();
+            c.arc(-1.1, -3, 1.2, 0, Math.PI * 2);
+            c.fill();
+        });
+    }
+
+    function drawGlasses(f) {
+        withSprite(f, f.midX, f.midY - f.box.h * 0.015, (c) => {
+            const squash = 1 - Math.abs(f.yaw) * 0.12;
+            [-19.2, 19.2].forEach((x) => {
+                c.save();
+                c.translate(x + f.yaw * 1.2, 0);
+                c.scale(squash, 1);
+
+                c.beginPath();
+                roundRect(c, -13.6, -8.6, 27.2, 17.2, 8.2);
+                const frameG = c.createLinearGradient(0, -8, 0, 8);
+                frameG.addColorStop(0, '#54648a');
+                frameG.addColorStop(0.5, '#11151f');
+                frameG.addColorStop(1, '#2c3648');
+                c.strokeStyle = frameG;
+                c.lineWidth = 2.6;
+                c.stroke();
+
+                c.save();
+                c.clip();
+                const lensG = c.createLinearGradient(-14, -9, 14, 9);
+                lensG.addColorStop(0, 'rgba(120,190,255,0.42)');
+                lensG.addColorStop(0.5, 'rgba(28,46,74,0.28)');
+                lensG.addColorStop(1, 'rgba(160,120,255,0.36)');
+                c.fillStyle = lensG;
+                c.fillRect(-14, -9, 28, 18);
+                c.globalAlpha = 0.3;
+                c.fillStyle = '#ffffff';
+                c.beginPath();
+                c.moveTo(-10, 7);
+                c.lineTo(1, -8);
+                c.lineTo(5, -8);
+                c.lineTo(-6, 7);
+                c.closePath();
+                c.fill();
+                c.restore();
+
+                c.beginPath();
+                c.moveTo(-10, -8.2);
+                c.quadraticCurveTo(0, -10, 10, -8.2);
+                c.strokeStyle = 'rgba(255,255,255,0.5)';
+                c.lineWidth = 0.9;
+                c.stroke();
+                c.restore();
+            });
+
+            c.strokeStyle = '#1a2130';
+            c.lineWidth = 2.2;
+            c.beginPath();
+            c.moveTo(-6.4, -2);
+            c.quadraticCurveTo(0, -3.8, 6.4, -2);
+            c.stroke();
+
+            c.strokeStyle = 'rgba(18,24,36,0.9)';
+            c.lineWidth = 1.8;
+            c.beginPath();
+            c.moveTo(-32, -2);
+            c.lineTo(-37, -4.5);
+            c.moveTo(32, -2);
+            c.lineTo(37, -4.5);
+            c.stroke();
+        });
+    }
+
+    function glowSprite(i) {
+        if (glowCache[i]) return glowCache[i];
+        const palette = ['255,120,190', '150,120,255', '90,225,255', '255,220,140'];
+        const rgb = palette[i % palette.length];
+        const s = 48;
+        const cv = document.createElement('canvas');
+        cv.width = s;
+        cv.height = s;
+        const c = cv.getContext('2d');
+        const g = c.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+        g.addColorStop(0, 'rgba(' + rgb + ',1)');
+        g.addColorStop(0.35, 'rgba(' + rgb + ',0.5)');
+        g.addColorStop(1, 'rgba(' + rgb + ',0)');
+        c.fillStyle = g;
+        c.fillRect(0, 0, s, s);
+        glowCache[i] = cv;
+        return cv;
+    }
+
+    let particleSeeds = null;
+    function drawParticles(f, now) {
+        const s = f.faceW / 100;
+        if (!particleSeeds) {
+            particleSeeds = [];
+            for (let i = 0; i < 60; i++) {
+                const a = Math.random() * Math.PI * 2;
+                const r = 30 + Math.pow(Math.random(), 0.7) * 58;
+                particleSeeds.push({
+                    x: Math.cos(a) * r,
+                    y: Math.sin(a) * r * 1.15,
+                    ph: Math.random() * Math.PI * 2,
+                    sp: 0.5 + Math.random() * 0.9,
+                    size: 7 + Math.random() * 11,
+                    ci: (Math.random() * 4) | 0,
+                });
+            }
+        }
+        const t = now * 0.001;
+        ctx.save();
+        ctx.translate(f.midX, f.midY);
+        ctx.rotate(f.roll * 0.4);
+        ctx.globalCompositeOperation = 'lighter';
+        for (const p of particleSeeds) {
+            const px = (p.x + Math.sin(t * p.sp + p.ph) * 7) * s;
+            const py = (p.y + Math.sin(t * p.sp * 1.3 + p.ph * 1.7) * 9) * s;
+            const size = p.size * s * (0.8 + Math.sin(t * p.sp * 2 + p.ph) * 0.2);
+            ctx.globalAlpha = 0.5 + Math.sin(t * p.sp * 2 + p.ph) * 0.3;
+            ctx.drawImage(glowSprite(p.ci), px - size / 2, py - size / 2, size, size);
+        }
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.restore();
+    }
+
+    function drawSprites(now) {
+        if (!soft || soft.pts.length < 68) return;
+        const f = faceInfo();
+        if (currentFx === 'catEars') drawCatEars(f, now);
+        else if (currentFx === 'crown') drawCrown(f, now);
+        else if (currentFx === 'glasses') drawGlasses(f);
+        else if (currentFx === 'particles') drawParticles(f, now);
+    }
+
+    /* =============== 主循环 =============== */
     function frame(now) {
         rafId = requestAnimationFrame(frame);
         if (paused) {
@@ -936,16 +1274,12 @@
         lastNow = now;
 
         drawVideo();
-        if (videoReady && FX_2D.includes(currentFx)) drawPrivacyFx();
         updateTracking(dt);
-        update3D(now);
 
-        if (renderer) {
-            try {
-                renderer.render(scene, camera3d);
-            } catch (err) {
-                console.warn('[three]', err);
-            }
+        if (videoReady && soft) {
+            if (currentFx === 'sigma') drawSigma();
+            else if (currentFx === 'mosaic' || currentFx === 'blur') drawPrivacyFx();
+            else if (FX_SPRITE.includes(currentFx)) drawSprites(now);
         }
         maybeDetect(now);
     }
@@ -962,37 +1296,23 @@
             return;
         }
         flash();
-
         const c = document.createElement('canvas');
         c.width = view.pxW;
         c.height = view.pxH;
-        const cx = c.getContext('2d');
-        cx.drawImage(layer2d, 0, 0);
-        if (renderer) {
-            // preserveDrawingBuffer 关闭时，必须在同一任务内先渲染再取帧
-            try {
-                update3D(performance.now());
-                renderer.render(scene, camera3d);
-                cx.drawImage(layer3d, 0, 0, c.width, c.height);
-            } catch (err) {
-                console.warn('[capture]', err);
-            }
-        }
+        c.getContext('2d').drawImage(layer, 0, 0);
 
         shotCanvas = c;
         shotBlob = null;
         previewImg.src = c.toDataURL('image/jpeg', 0.92);
         previewModal.hidden = false;
-
         c.toBlob((blob) => { shotBlob = blob; }, 'image/jpeg', 0.92);
     }
 
     function saveShot() {
         if (!shotCanvas) return;
         const name = 'AR-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.jpg';
-        const url = shotCanvas.toDataURL('image/jpeg', 0.92);
         const a = document.createElement('a');
-        a.href = url;
+        a.href = shotCanvas.toDataURL('image/jpeg', 0.92);
         a.download = name;
         document.body.appendChild(a);
         a.click();
@@ -1057,8 +1377,6 @@
         $('closeHelp').addEventListener('click', () => { helpModal.hidden = true; });
         $('closePreview').addEventListener('click', () => { previewModal.hidden = true; });
         $('saveBtn').addEventListener('click', saveShot);
-
-        // 长按保存分享
         $('saveBtn').addEventListener('contextmenu', (e) => {
             e.preventDefault();
             shareShot();
@@ -1077,7 +1395,10 @@
                 helpModal.hidden = true;
                 return;
             }
-            const map = { '0': 'none', '1': 'mosaic', '2': 'blur', '3': 'catEars', '4': 'crown', '5': 'glasses', '6': 'particles' };
+            const map = {
+                '0': 'none', '1': 'sigma', '2': 'mosaic', '3': 'blur',
+                '4': 'catEars', '5': 'crown', '6': 'glasses', '7': 'particles',
+            };
             if (map[e.key]) {
                 setFx(map[e.key]);
                 return;
@@ -1113,13 +1434,9 @@
     function cleanup() {
         cancelAnimationFrame(rafId);
         stopStream();
-        if (renderer) {
-            renderer.dispose();
-            renderer = null;
-        }
     }
 
-    // 调试入口：?debug 时可在控制台查看追踪状态
+    /* =============== 启动 =============== */
     if (location.search.indexOf('debug') >= 0) {
         window.__arDebug = () => JSON.parse(JSON.stringify({
             currentFx,
@@ -1128,20 +1445,16 @@
             cameraMap,
             rawTrack,
             soft,
+            detecting,
+            detectAttempts,
+            detectHits,
             detectInterval,
             lastDetectionCost,
+            sigmaCost,
             backend: faceapi && faceapi.tf ? faceapi.tf.getBackend() : null,
-            renderer: renderer ? renderer.getSize(new THREE.Vector2()).toArray() : null,
-            camera: camera3d ? [camera3d.left, camera3d.right, camera3d.top, camera3d.bottom] : null,
-            obj: Object.keys(objects).reduce((acc, k) => {
-                const v = objects[k];
-                acc[k] = { vis: v.visible, p: v.position.toArray(), s: v.scale.x, r: [v.rotation.x, v.rotation.y, v.rotation.z] };
-                return acc;
-            }, {}),
         }));
     }
 
-    /* =============== 启动 =============== */
     async function boot() {
         bindUI();
         resize();
